@@ -526,3 +526,36 @@ def test_session_toolkit_isolated_dirs(tmp_path):
     asyncio.run(main.bound_execute_python_code("open('f.txt','w').write('B')", work_dir=str(b)))
     assert (a / "f.txt").read_text() == "A"
     assert (b / "f.txt").read_text() == "B"
+
+
+# ---------------------------------------------------------------------------
+# 对话流程接入：会话工作目录与文件注记
+# ---------------------------------------------------------------------------
+
+
+def test_chat_injects_file_note_and_workspace(client):
+    seen = {}
+
+    class RecordingModel(FakeModel):
+        async def __call__(self, prompt, tools=None, tool_choice=None):
+            seen["prompt"] = prompt
+            return await super().__call__(prompt, tools, tool_choice)
+
+    main.state.model = RecordingModel([[[T("ok")]]])
+    client.post("/api/chat", json={"message": "解析这个", "session_id": "sess-a",
+                                   "files": ["report.pdf"]}, headers=USER)
+    blob = json.dumps(seen["prompt"], ensure_ascii=False)
+    assert "report.pdf" in blob and "工作目录" in blob and "sess-a" in blob
+
+
+def test_chat_without_sid_uses_default(client):
+    main.state.model = FakeModel([[[T("ok")]]])
+    r = client.post("/api/chat", json={"message": "hi"}, headers=USER)
+    assert r.status_code == 200
+    assert (main.WORKSPACE_DIR / "default").is_dir()
+
+
+def test_chat_invalid_sid_returns_422(client):
+    main.state.model = FakeModel([[[T("ok")]]])
+    r = client.post("/api/chat", json={"message": "hi", "session_id": "../evil"}, headers=USER)
+    assert r.status_code == 422

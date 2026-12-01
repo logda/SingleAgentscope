@@ -133,9 +133,18 @@ class ChatMessage(BaseModel):
     content: str
 
 
+WORKSPACE_GUIDE = (
+    "\n\n[工作目录] 你的文件工作目录是当前会话专属目录，所有相对路径都相对于它；读写文件请用相对路径。"
+    "你生成的文件产物会保存在该目录，用户可下载。生成文件后请在回复中提供下载链接："
+    "[文件名](/api/files/{{name}}?session_id={sid})"
+)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
     history: list[ChatMessage] = Field(default_factory=list)
+    session_id: str = Field(default="default", pattern=r"^[A-Za-z0-9_-]{4,64}$")
+    files: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -423,12 +432,20 @@ async def stream_chat(req: ChatRequest) -> Any:
           / done / error。Thought 与工具入参仅记服务端日志。
     """
     agent_name = state.config.name
+    session_dir = _session_dir(req.session_id)
+    toolkit = build_session_toolkit(state.toolkit, session_dir, state.config.enable_shell)
+    sys_prompt = state.config.sys_prompt + WORKSPACE_GUIDE.format(sid=req.session_id)
+    message = req.message
+    if req.files:
+        message += "\n\n[系统] 本轮用户上传了以下文件（位于你的工作目录，相对路径）：\n"
+        message += "\n".join(f"- {n}" for n in req.files)
+        message += "\n请使用工具读取并解析这些文件来回答。"
     agent = ReActAgent(
         name=agent_name,
-        sys_prompt=state.config.sys_prompt,
+        sys_prompt=sys_prompt,
         model=state.model,
         formatter=state.formatter,
-        toolkit=state.toolkit,
+        toolkit=toolkit,
         memory=InMemoryMemory(),
         max_iters=MAX_ITERS,
         enable_rewrite_query=False,
@@ -440,7 +457,7 @@ async def stream_chat(req: ChatRequest) -> Any:
         role = "user" if m.role == "user" else "assistant"
         await agent.memory.add(Msg("user" if role == "user" else agent_name, m.content, role))
 
-    task = asyncio.create_task(agent.reply(Msg("user", req.message, "user")))
+    task = asyncio.create_task(agent.reply(Msg("user", message, "user")))
     queue_get: asyncio.Task | None = None
     cur_msg_id: str | None = None  # 当前正在流式输出的那条消息
     cur_prefix = ""  # 该消息已推送给端上的文本前缀（消息内容为累积文本，需差分）
