@@ -81,6 +81,34 @@ DEFAULT_SYS_PROMPT = (
 )
 
 
+# ---------------------------------------------------------------------------
+# 会话身份与路径安全
+# ---------------------------------------------------------------------------
+SID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _safe_join(base: Path, user_path: str) -> Path:
+    """把 user_path 解析到 base 目录内；越界（.. 穿越或外部绝对路径）抛 ValueError。"""
+    base = base.resolve()
+    p = Path(user_path)
+    p = (p if p.is_absolute() else base / p).resolve()
+    if p != base and base not in p.parents:
+        raise ValueError(f"非法路径: {user_path}")
+    return p
+
+
+def _require_sid(sid: str) -> str:
+    if not SID_PATTERN.match(sid or ""):
+        raise HTTPException(status_code=400, detail="非法的 session_id")
+    return sid
+
+
+def _session_dir(sid: str) -> Path:
+    d = WORKSPACE_DIR / sid
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 class AppConfig(BaseModel):
     """可由管理后台在线修改的全局配置，持久化到 config.json。"""
 

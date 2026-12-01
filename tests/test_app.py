@@ -81,6 +81,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "AGENT_FILE", tmp_path / "AGENT.yaml")
     # 隔离本机 .env 中的密钥，保证"未配置模型"场景可测
     monkeypatch.setattr(main, "LLM_API_KEY", "")
+    monkeypatch.setattr(main, "WORKSPACE_DIR", tmp_path / "workspace")
     monkeypatch.setattr(main, "state", main._State())
     with TestClient(main.app) as c:
         yield c
@@ -351,3 +352,40 @@ def test_skill_upload_disabled_returns_403(client, monkeypatch):
     assert r.status_code == 403
     assert "禁用" in r.json()["detail"]
     assert not (main.SKILLS_DIR / "demo-skill").exists()
+
+
+# ---------------------------------------------------------------------------
+# 会话身份与路径安全
+# ---------------------------------------------------------------------------
+
+
+def test_safe_join_relative_resolves_within_base(tmp_path):
+    p = main._safe_join(tmp_path, "a/b.txt")
+    assert p == (tmp_path / "a" / "b.txt").resolve()
+
+
+def test_safe_join_rejects_parent_escape(tmp_path):
+    with pytest.raises(ValueError):
+        main._safe_join(tmp_path, "../evil.txt")
+
+
+def test_safe_join_rejects_absolute_outside(tmp_path):
+    with pytest.raises(ValueError):
+        main._safe_join(tmp_path, "/etc/passwd")
+
+
+def test_sid_pattern():
+    assert main.SID_PATTERN.match("default")
+    assert main.SID_PATTERN.match("sess-a")
+    assert main.SID_PATTERN.match("a" * 64)
+    assert not main.SID_PATTERN.match("abc")          # 过短
+    assert not main.SID_PATTERN.match("../evil")      # 非法字符
+    assert not main.SID_PATTERN.match("a" * 65)       # 过长
+
+
+def test_require_sid_rejects_invalid():
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as ei:
+        main._require_sid("../evil")
+    assert ei.value.status_code == 400
+    assert main._require_sid("sess-a") == "sess-a"
