@@ -1,0 +1,3 @@
+# 智能体自己的依赖，构建时安装到镜像里；基础镜像已含 agentscope / fastapi 等框架依赖
+pypdf>=5.0
+pdfplumber>=0.11

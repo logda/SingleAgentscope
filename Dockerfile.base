@@ -1,0 +1,34 @@
+# SingleAgentscope 基础镜像：只含脚手架与框架依赖，不含任何智能体定义。
+# 智能体镜像 FROM 本镜像后，再叠加自己的 requirements.txt / AGENT.yaml / skills/。
+#
+# 构建：docker build -f Dockerfile.base -t singleagentscope-base:py3.12 .
+#   可选：--build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+FROM python:3.12-slim
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=5
+
+WORKDIR /app
+
+# 先装依赖再拷代码，代码变更时命中层缓存
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY main.py ./
+COPY static/ ./static/
+
+# 非 root 运行；/data 挂卷用于持久化 config.json，/app/workspace 为文件工作区
+RUN useradd -m -u 1000 app \
+    && mkdir -p /app/skills /app/workspace /data \
+    && chown -R app:app /app /data
+USER app
+
+ENV CONFIG_PATH=/data/config.json
+
+EXPOSE 8000
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

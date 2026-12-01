@@ -1,0 +1,14 @@
+.venv/
+.uv-cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+config.json
+# 会话文件工作区（用户上传/Agent 产物），不入库
+workspace/
+# Superpowers SDD 临时工作区
+.superpowers/
+# 技能目录由管理员通过后台维护；保留示例结构
+skills/*
+!skills/.gitkeep

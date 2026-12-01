@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>管理后台 · SingleAgentscope</title>
+  <!-- Tailwind / Alpine.js 走 CDN（版本锁定），无需构建 -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+  <style>[x-cloak] { display: none !important; }</style>
+</head>
+<body class="bg-slate-100 text-slate-800 min-h-screen">
+  <div x-data="admin()" x-init="init()" x-cloak>
+
+    <header class="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between">
+      <div>
+        <h1 class="font-semibold text-lg">管理后台</h1>
+        <p class="text-xs text-slate-500">技能上传后即刻热重载；全局指令保存后对所有在线用户生效</p>
+      </div>
+      <div class="flex items-center gap-3">
+        <a href="/" class="text-sm text-indigo-600 hover:underline">← 用户页面</a>
+        <button @click="logout()" class="text-sm text-slate-500 hover:text-slate-800">退出</button>
+      </div>
+    </header>
+
+    <main class="max-w-6xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+      <!-- 左：技能看板 -->
+      <section class="lg:col-span-2 space-y-6">
+        <div class="bg-white rounded-2xl border border-slate-200 p-6">
+          <h2 class="font-semibold mb-4">技能上传</h2>
+          <div class="border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition"
+               :class="dragging ? 'border-indigo-500 bg-indigo-50' : 'border-slate-300 hover:border-indigo-300'"
+               @dragover.prevent="dragging = true" @dragleave.prevent="dragging = false"
+               @drop.prevent="onDrop($event)" @click="$refs.file.click()">
+            <input type="file" x-ref="file" class="hidden" accept=".zip,.skill,.md" @change="onPick($event)" />
+            <div class="text-3xl mb-2">📦</div>
+            <div class="text-sm text-slate-600">拖拽 <code class="bg-slate-100 px-1 rounded">.zip</code> 压缩包到此处，或点击选择文件</div>
+            <div class="text-xs text-slate-400 mt-1">压缩包根目录（或一级子目录）需包含 SKILL.md；也支持单个 SKILL.md</div>
+          </div>
+          <div x-show="uploading" class="mt-3 text-sm text-indigo-600">上传中…</div>
+          <div x-show="message" :class="messageType === 'error' ? 'text-rose-600' : 'text-emerald-600'" class="mt-3 text-sm whitespace-pre-line" x-text="message"></div>
+        </div>
+
+        <div class="bg-white rounded-2xl border border-slate-200 p-6">
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="font-semibold">已注册技能 <span class="text-slate-400 font-normal text-sm" x-text="'(' + skills.length + ')'"></span></h2>
+            <button @click="loadSkills()" class="text-sm text-indigo-600 hover:underline">刷新</button>
+          </div>
+          <div x-show="errors.length" class="mb-4 rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-800">
+            <div class="font-medium mb-1">加载时有技能被跳过：</div>
+            <ul class="list-disc pl-4 space-y-0.5"><template x-for="e in errors" :key="e"><li x-text="e"></li></template></ul>
+          </div>
+          <div x-show="!skills.length" class="text-sm text-slate-400 py-6 text-center">尚未注册任何技能</div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <template x-for="s in skills" :key="s.name">
+              <div class="rounded-xl border border-slate-200 p-4 hover:border-indigo-300 transition">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-medium" x-text="s.name"></div>
+                  <span class="text-[10px] bg-indigo-50 text-indigo-600 px-1.5 py-0.5 rounded">SKILL.md</span>
+                </div>
+                <div class="text-xs text-slate-500 mt-1 leading-relaxed" x-text="s.description"></div>
+                <div class="text-[11px] text-slate-400 mt-2 font-mono truncate" x-text="s.dir" :title="s.dir"></div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右：全局配置 -->
+      <section class="space-y-6">
+        <div class="bg-white rounded-2xl border border-slate-200 p-6">
+          <h2 class="font-semibold mb-4">全局指令（System Prompt）</h2>
+          <textarea x-model="cfg.sys_prompt" rows="14"
+                    class="w-full rounded-lg border border-slate-300 p-3 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 font-mono"></textarea>
+          <label class="flex items-start gap-2 mt-4 text-sm cursor-pointer">
+            <input type="checkbox" x-model="cfg.enable_shell" class="mt-0.5" />
+            <span>允许 Agent 执行 <code class="bg-slate-100 px-1 rounded">execute_shell_command</code><br />
+            <span class="text-xs text-slate-400">公网多用户部署建议关闭，仅保留 Python / 文件读写工具</span></span>
+          </label>
+          <button @click="saveConfig()" :disabled="saving"
+                  class="mt-4 w-full bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-sm font-medium rounded-lg py-2">
+            保存并生效
+          </button>
+          <div x-show="cfgMessage" class="mt-2 text-sm" :class="cfgOk ? 'text-emerald-600' : 'text-rose-600'" x-text="cfgMessage"></div>
+        </div>
+
+        <div class="bg-white rounded-2xl border border-slate-200 p-6 text-xs text-slate-500 space-y-1.5">
+          <div class="font-medium text-slate-700 text-sm mb-2">说明</div>
+          <div>• 技能目录位于服务端 <code class="bg-slate-100 px-1 rounded">skills/</code>，同名技能上传会覆盖。</div>
+          <div>• Agent 的工具：读文件 / 写文件 / 执行 Python（/ Shell，取决于开关）。</div>
+          <div>• Agent 会在需要时自行阅读技能目录下的 SKILL.md 与附带脚本。</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 管理员密码弹窗 -->
+    <div x-show="!authed" x-cloak class="fixed inset-0 bg-slate-900/60 flex items-center justify-center z-50">
+      <form class="bg-white rounded-2xl p-6 w-80 shadow-xl" @submit.prevent="submitToken()">
+        <div class="font-semibold mb-1">管理员登录</div>
+        <div class="text-xs text-slate-500 mb-4">请输入管理员密码（服务端 .env 中的 ADMIN_PASSWORD）</div>
+        <input type="password" x-model="tokenInput" autofocus class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 mb-3" placeholder="管理员密码" />
+        <div x-show="tokenError" class="text-xs text-rose-600 mb-2" x-text="tokenError"></div>
+        <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg py-2">登录</button>
+      </form>
+    </div>
+  </div>
+
+<script>
+function admin() {
+  return {
+    token: localStorage.getItem('ga_admin_token') || '',
+    tokenInput: '',
+    tokenError: '',
+    authed: false,
+    skills: [],
+    errors: [],
+    cfg: { sys_prompt: '', enable_shell: true },
+    dragging: false,
+    uploading: false,
+    saving: false,
+    message: '',
+    messageType: 'ok',
+    cfgMessage: '',
+    cfgOk: true,
+
+    async init() {
+      if (this.token) {
+        try {
+          const r = await fetch('/api/admin/skills', { headers: this.headers() });
+          if (r.ok) { this.authed = true; await this.loadAll(); return; }
+        } catch (e) {}
+      }
+      this.tokenInput = this.token;
+    },
+
+    headers() { return { 'X-Admin-Token': this.token || '' }; },
+
+    async submitToken() {
+      this.token = this.tokenInput.trim();
+      this.tokenError = '';
+      const r = await fetch('/api/admin/skills', { headers: this.headers() });
+      if (r.ok) {
+        localStorage.setItem('ga_admin_token', this.token);
+        this.authed = true;
+        await this.loadAll();
+      } else {
+        this.tokenError = '密码错误';
+      }
+    },
+
+    logout() {
+      localStorage.removeItem('ga_admin_token');
+      this.token = ''; this.tokenInput = ''; this.authed = false;
+    },
+
+    async loadAll() { await Promise.all([this.loadSkills(), this.loadConfig()]); },
+
+    async loadSkills() {
+      const r = await fetch('/api/admin/skills', { headers: this.headers() });
+      if (!r.ok) return this.reject(r);
+      const j = await r.json();
+      this.skills = j.skills; this.errors = j.errors;
+    },
+
+    async loadConfig() {
+      const r = await fetch('/api/admin/config', { headers: this.headers() });
+      if (!r.ok) return this.reject(r);
+      this.cfg = await r.json();
+    },
+
+    async saveConfig() {
+      this.saving = true; this.cfgMessage = '';
+      try {
+        const r = await fetch('/api/admin/config', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json', ...this.headers() },
+          body: JSON.stringify(this.cfg),
+        });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || r.statusText);
+        this.cfg = { sys_prompt: j.sys_prompt, enable_shell: j.enable_shell };
+        this.skills = j.skills; this.errors = j.errors;
+        this.cfgOk = true; this.cfgMessage = '已保存并热重载生效';
+      } catch (e) { this.cfgOk = false; this.cfgMessage = e.message; }
+      finally { this.saving = false; }
+    },
+
+    async upload(file) {
+      this.uploading = true; this.message = '';
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const r = await fetch('/api/admin/skills', { method: 'POST', headers: this.headers(), body: fd });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.detail || r.statusText);
+        this.skills = j.skills; this.errors = j.errors;
+        this.messageType = 'ok';
+        this.message = `已安装技能「${j.installed}」并热重载，当前共 ${j.skills.length} 个技能`;
+      } catch (e) {
+        this.messageType = 'error'; this.message = '安装失败：' + e.message;
+      } finally { this.uploading = false; }
+    },
+
+    onDrop(e) {
+      this.dragging = false;
+      const f = e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) this.upload(f);
+    },
+    onPick(e) {
+      const f = e.target.files && e.target.files[0];
+      if (f) this.upload(f);
+      e.target.value = '';
+    },
+
+    async reject(r) {
+      if (r.status === 401) { this.authed = false; this.tokenInput = this.token; }
+    },
+  };
+}
+</script>
+</body>
+</html>

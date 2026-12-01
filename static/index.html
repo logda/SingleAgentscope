@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Assistant</title>
+  <!-- Tailwind / Alpine.js / marked 均走 CDN（版本锁定），无需构建；内网部署时可下载到 /static 本地引用 -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .bubble :not(pre) > code { background: #f1f5f9; padding: 0.1rem 0.35rem; border-radius: 0.25rem; font-size: 0.875em; }
+    .bubble pre { background: #0f172a; color: #e2e8f0; padding: 0.75rem 1rem; border-radius: 0.5rem; overflow-x: auto; font-size: 0.85em; }
+    .bubble pre code { background: transparent; padding: 0; }
+    .bubble table { border-collapse: collapse; margin: 0.5rem 0; }
+    .bubble th, .bubble td { border: 1px solid #e2e8f0; padding: 0.25rem 0.6rem; }
+    .bubble p { margin: 0.35rem 0; }
+    .bubble ul, .bubble ol { padding-left: 1.25rem; }
+    @keyframes blink { 50% { opacity: 0; } }
+    .cursor-blink { display: inline-block; width: 2px; height: 1em; background: currentColor; vertical-align: -2px; animation: blink 1s infinite; }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-800 h-screen flex flex-col">
+  <div x-data="chat()" x-init="init()" x-cloak class="flex flex-col h-full">
+
+    <!-- 顶部栏 -->
+    <header class="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between shrink-0">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-lg">A</div>
+        <div>
+          <div class="font-semibold leading-tight" x-text="agentName"></div>
+          <div class="text-xs text-slate-500">基于 AgentScope · Skill 驱动的单任务助手</div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="clearChat()" class="text-sm text-slate-500 hover:text-slate-800 px-2 py-1 rounded hover:bg-slate-100">清空对话</button>
+        <button @click="logout()" x-show="requiresAuth" class="text-sm text-slate-500 hover:text-slate-800 px-2 py-1 rounded hover:bg-slate-100">退出</button>
+      </div>
+    </header>
+
+    <!-- 消息流 -->
+    <main class="flex-1 overflow-y-auto px-4 py-6" x-ref="scroller">
+      <div class="max-w-3xl mx-auto space-y-4">
+        <template x-for="(m, i) in messages" :key="i">
+          <div class="flex" :class="m.role === 'user' ? 'justify-end' : 'justify-start'">
+            <div class="max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm"
+                 :class="m.role === 'user' ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-white border border-slate-200 rounded-bl-sm'">
+              <div class="bubble" x-html="m.role === 'user' ? escapeHtml(m.content) : render(m.content)"></div>
+              <span x-show="m.role === 'assistant' && m.content && loading && i === messages.length - 1 && !m.status" class="cursor-blink ml-0.5"></span>
+              <div x-show="m.status" class="mt-2 flex items-center gap-2 text-xs text-slate-500">
+                <svg class="animate-spin h-3.5 w-3.5 text-indigo-500" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/></svg>
+                <span x-text="m.status"></span>
+              </div>
+            </div>
+          </div>
+        </template>
+        <div x-show="messages.length === 0" class="text-center text-slate-400 text-sm py-16">
+          <div class="text-4xl mb-3">👋</div>
+          有什么可以帮你？
+        </div>
+      </div>
+    </main>
+
+    <!-- 输入区 -->
+    <footer class="shrink-0 border-t border-slate-200 bg-white px-4 py-3">
+      <form class="max-w-3xl mx-auto flex items-end gap-2" @submit.prevent="send()">
+        <textarea x-ref="input" x-model="input" @keydown.enter.prevent="if (!$event.shiftKey) send()"
+                  rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+                  class="flex-1 resize-none rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 max-h-40"
+                  :disabled="loading" x-effect="autoGrow()"></textarea>
+        <button x-show="!loading" type="submit" :disabled="!input.trim()"
+                class="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-sm font-medium rounded-xl px-4 py-2.5">发送</button>
+        <button x-show="loading" x-cloak type="button" @click="stop()"
+                class="bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium rounded-xl px-4 py-2.5">停止生成</button>
+      </form>
+    </footer>
+
+    <!-- 访问码弹窗 -->
+    <div x-show="!authed" x-cloak class="fixed inset-0 bg-slate-900/60 flex items-center justify-center z-50">
+      <form class="bg-white rounded-2xl p-6 w-80 shadow-xl" @submit.prevent="submitToken()">
+        <div class="font-semibold mb-1">请输入访问码</div>
+        <div class="text-xs text-slate-500 mb-4">访问码由管理员统一分发，输入一次后保存在本机浏览器。</div>
+        <input type="password" x-model="tokenInput" autofocus class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 mb-3" placeholder="访问码" />
+        <div x-show="tokenError" class="text-xs text-rose-600 mb-2" x-text="tokenError"></div>
+        <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg py-2">进入</button>
+      </form>
+    </div>
+  </div>
+
+<script>
+function chat() {
+  return {
+    agentName: 'Assistant',
+    messages: [],         // {role, content, status}
+    input: '',
+    loading: false,
+    controller: null,
+    requiresAuth: false,
+    authed: false,
+    token: localStorage.getItem('ga_token') || new URLSearchParams(location.search).get('token') || '',
+    tokenInput: '',
+    tokenError: '',
+
+    async init() {
+      try { marked.use({ breaks: true, gfm: true }); } catch (e) { /* 旧版 marked 没有 use，parse 时再传选项 */ }
+      await this.checkAuth();
+      this.$watch('input', () => this.$nextTick(() => this.autoGrow()));
+    },
+
+    async checkAuth() {
+      try {
+        const r = await fetch('/api/me', { headers: this.headers() });
+        if (r.ok) {
+          const j = await r.json();
+          this.requiresAuth = j.requires_auth;
+          this.agentName = j.agent_name || this.agentName;
+          if (this.requiresAuth && this.token) localStorage.setItem('ga_token', this.token);
+          this.authed = true;
+          this.$nextTick(() => this.$refs.input && this.$refs.input.focus());
+          return;
+        }
+      } catch (e) { /* 网络异常时也弹窗 */ }
+      this.requiresAuth = true;
+      this.tokenInput = this.token;
+      this.authed = false;
+    },
+
+    headers() { return this.token ? { 'X-User-Token': this.token } : {}; },
+
+    async submitToken() {
+      this.token = this.tokenInput.trim();
+      this.tokenError = '';
+      await this.checkAuth();
+      if (!this.authed) this.tokenError = '访问码无效，请重试';
+    },
+
+    logout() {
+      localStorage.removeItem('ga_token');
+      this.token = ''; this.tokenInput = '';
+      this.checkAuth();
+    },
+
+    async send() {
+      const text = this.input.trim();
+      if (!text || this.loading) return;
+      this.input = '';
+      this.messages.push({ role: 'user', content: text });
+      this.messages.push({ role: 'assistant', content: '', status: '准备中…' });
+      // 必须取 Alpine 的响应式代理，而不是 push 进去的原始对象，否则流式更新不触发渲染
+      const assistant = this.messages[this.messages.length - 1];
+      this.loading = true;
+      this.controller = new AbortController();
+      this.scroll();
+
+      // 历史只带 user/assistant 的文本内容
+      const history = this.messages.slice(0, -2).map(({ role, content }) => ({ role, content }));
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...this.headers() },
+          body: JSON.stringify({ history, message: text }),
+          signal: this.controller.signal,
+        });
+        if (!res.ok) {
+          let detail = res.statusText;
+          try { detail = (await res.json()).detail || detail; } catch (e) {}
+          throw new Error(detail);
+        }
+        await this.readSSE(res, assistant);
+        assistant.status = '';
+      } catch (e) {
+        if (e.name !== 'AbortError') {
+          assistant.content = assistant.content || ('⚠️ ' + e.message);
+        }
+        assistant.status = '';
+      } finally {
+        this.loading = false;
+        this.controller = null;
+        this.scroll();
+        this.$nextTick(() => this.$refs.input && this.$refs.input.focus());
+      }
+    },
+
+    async readSSE(res, assistant) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+          const frame = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
+          const line = frame.split('\n').find(l => l.startsWith('data:'));
+          if (!line) continue;
+          const evt = JSON.parse(line.slice(5).trim());
+          if (evt.type === 'delta') { assistant.content += evt.text; assistant.status = ''; }
+          else if (evt.type === 'reset') { assistant.content = ''; }
+          else if (evt.type === 'status') { assistant.status = evt.text; }
+          else if (evt.type === 'done') { if (!assistant.content && evt.text) assistant.content = evt.text; assistant.status = ''; }
+          else if (evt.type === 'error') { assistant.content = assistant.content || ('⚠️ ' + evt.text); assistant.status = ''; }
+          this.scroll();
+        }
+      }
+    },
+
+    stop() { if (this.controller) this.controller.abort(); },
+
+    clearChat() { if (!this.loading) this.messages = []; },
+
+    render(md) {
+      try { return marked.parse(md || '', { breaks: true, gfm: true }); } catch (e) { return this.escapeHtml(md); }
+    },
+    escapeHtml(s) {
+      return (s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    },
+    autoGrow() {
+      const el = this.$refs.input;
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 160) + 'px';
+    },
+    scroll() {
+      this.$nextTick(() => { const s = this.$refs.scroller; if (s) s.scrollTop = s.scrollHeight; });
+    },
+  };
+}
+</script>
+</body>
+</html>

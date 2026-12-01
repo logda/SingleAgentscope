@@ -1,0 +1,21 @@
+# 基础镜像只拷贝 requirements.txt / main.py / static/，其余一律排除
+.venv/
+.uv-cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.env
+.env.example
+config.json
+AGENT.yaml
+.git/
+.gitignore
+tests/
+skills/
+workspace/
+examples/
+docker-compose.yml
+Dockerfile.base
+.dockerignore
+README.md

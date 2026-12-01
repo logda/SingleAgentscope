@@ -1,0 +1,17 @@
+# AgentScope：本仓库内为源码安装（ editable），生产环境可直接用 PyPI 版本
+# 本地开发：uv pip install -e ../agentscope
+# 锁 <2：PyPI 的 2.x 已移除 ReActAgent 等接口，与本项目不兼容
+agentscope>=1.0.19,<2
+# agentscope 1.0.19dev 与 mcp>=2 不兼容（streamablehttp_client 被重命名），需锁 <2
+mcp<2
+# agentscope 未声明但运行时必需的依赖
+greenlet
+tqdm
+
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
+python-frontmatter>=1.0
+python-dotenv>=1.0
+# 读取随镜像分发的 AGENT.yaml
+pyyaml>=6.0

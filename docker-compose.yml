@@ -1,0 +1,42 @@
+# 同时运行两个示例智能体，各自独立的镜像、依赖与数据卷。
+#
+# 前置：先构建基础镜像（compose 不负责构建 base，避免多起一个无用容器）
+#   docker build -f Dockerfile.base -t singleagentscope-base:py3.12 .
+# 启动：
+#   docker compose up -d --build
+# ${VAR} 会从同目录 .env 读取，密钥不进入镜像。
+
+x-agent-env: &agent-env
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+  LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+  USER_TOKEN: ${USER_TOKEN:-}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+  MAX_ITERS: ${MAX_ITERS:-10}
+  # 技能随镜像分发，生产镜像关闭后台上传
+  ALLOW_SKILL_UPLOAD: "false"
+
+services:
+  demo-agent:
+    build: ./examples/demo-agent
+    image: demo-agent:latest
+    ports:
+      - "8001:8000"
+    environment: *agent-env
+    volumes:
+      - demo-data:/data
+    restart: unless-stopped
+
+  pdf-agent:
+    build: ./examples/pdf-agent
+    image: pdf-agent:latest
+    ports:
+      - "8002:8000"
+    environment: *agent-env
+    volumes:
+      - pdf-data:/data
+    restart: unless-stopped
+
+volumes:
+  demo-data:
+  pdf-data:
