@@ -7,6 +7,7 @@ import io
 import json
 import os
 import zipfile
+import asyncio
 
 import pytest
 
@@ -453,3 +454,75 @@ def test_download_rejects_traversal(client):
 
 def test_file_invalid_sid_returns_400(client):
     assert client.get("/api/files", params={"session_id": "../evil"}, headers=USER).status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 会话工具沙箱
+# ---------------------------------------------------------------------------
+
+
+def test_bound_view_resolves_relative(tmp_path):
+    d = tmp_path / "sess"; d.mkdir()
+    (d / "a.txt").write_text("hello")
+    resp = asyncio.run(main.bound_view_text_file("a.txt", work_dir=str(d)))
+    assert "hello" in resp.content[0]["text"]
+
+
+def test_bound_view_rejects_parent_escape(tmp_path):
+    d = tmp_path / "sess"; d.mkdir()
+    resp = asyncio.run(main.bound_view_text_file("../secret.txt", work_dir=str(d)))
+    assert "非法路径" in resp.content[0]["text"]
+
+
+def test_bound_view_rejects_absolute_escape(tmp_path):
+    d = tmp_path / "sess"; d.mkdir()
+    resp = asyncio.run(main.bound_view_text_file("/etc/passwd", work_dir=str(d)))
+    assert "非法路径" in resp.content[0]["text"]
+
+
+def test_bound_write_creates_in_session_dir(tmp_path):
+    d = tmp_path / "sess"; d.mkdir()
+    asyncio.run(main.bound_write_text_file("out.txt", "data", work_dir=str(d)))
+    assert (d / "out.txt").read_text() == "data"
+
+
+def test_bound_python_writes_to_session_dir(tmp_path):
+    d = tmp_path / "sess"; d.mkdir()
+    resp = asyncio.run(main.bound_execute_python_code(
+        "open('out.txt','w').write('hi')", work_dir=str(d)))
+    assert "<returncode>0</returncode>" in resp.content[0]["text"]
+    assert (d / "out.txt").read_text() == "hi"
+
+
+def test_bound_shell_cwd_is_session_dir(tmp_path):
+    d = tmp_path / "sess"; d.mkdir()
+    resp = asyncio.run(main.bound_execute_shell_command("pwd", work_dir=str(d)))
+    assert str(d) in resp.content[0]["text"]
+
+
+def test_session_toolkit_reuses_skills_and_hides_work_dir(client):
+    (main.SKILLS_DIR / "demo").mkdir()
+    (main.SKILLS_DIR / "demo" / "SKILL.md").write_text(GOOD_SKILL)
+    main.reload_toolkit()
+    tk = main.build_session_toolkit(main.state.toolkit, main.WORKSPACE_DIR / "sess-a", True)
+    assert tk.get_agent_skill_prompt() is not None
+    schemas = tk.get_json_schemas()
+    names = [t["function"]["name"] for t in schemas]
+    assert {"view_text_file", "write_text_file", "execute_python_code", "execute_shell_command"} <= set(names)
+    for t in schemas:
+        assert "work_dir" not in t["function"]["parameters"].get("properties", {})
+
+
+def test_session_toolkit_shell_off(client):
+    tk = main.build_session_toolkit(main.state.toolkit, main.WORKSPACE_DIR / "sess-a", False)
+    names = [t["function"]["name"] for t in tk.get_json_schemas()]
+    assert "execute_shell_command" not in names
+    assert "execute_python_code" in names
+
+
+def test_session_toolkit_isolated_dirs(tmp_path):
+    a = tmp_path / "a"; b = tmp_path / "b"; a.mkdir(); b.mkdir()
+    asyncio.run(main.bound_execute_python_code("open('f.txt','w').write('A')", work_dir=str(a)))
+    asyncio.run(main.bound_execute_python_code("open('f.txt','w').write('B')", work_dir=str(b)))
+    assert (a / "f.txt").read_text() == "A"
+    assert (b / "f.txt").read_text() == "B"

@@ -17,8 +17,11 @@ import os
 import re
 import secrets
 import shutil
+import sys
+import tempfile
 import zipfile
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,10 +37,11 @@ from urllib.parse import quote
 from agentscope.agent import ReActAgent
 from agentscope.formatter import OpenAIChatFormatter
 from agentscope.memory import InMemoryMemory
-from agentscope.message import Msg
+from agentscope.message import Msg, TextBlock
 from agentscope.model import OpenAIChatModel
 from agentscope.tool import (
     Toolkit,
+    ToolResponse,
     execute_python_code,
     execute_shell_command,
     view_text_file,
@@ -230,6 +234,123 @@ def reload_toolkit() -> tuple[list[SkillInfo], list[str]]:
     state.skills = skills
     state.errors = errors
     return skills, errors
+
+
+# ---------------------------------------------------------------------------
+# 会话工具沙箱：把文件/执行工具绑定到会话目录，硬隔离
+# ---------------------------------------------------------------------------
+
+
+def _err_response(text: str) -> ToolResponse:
+    return ToolResponse(content=[TextBlock(type="text", text=text)])
+
+
+async def _capture(proc: asyncio.subprocess.Process, timeout: float) -> ToolResponse:
+    """等待子进程结束并捕获输出，超时则终止；契约与原生执行工具一致。"""
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+        stdout, stderr = await proc.communicate()
+        out, err, rc = stdout.decode("utf-8"), stderr.decode("utf-8"), proc.returncode
+    except asyncio.TimeoutError:
+        rc = -1
+        try:
+            proc.terminate()
+            stdout, stderr = await proc.communicate()
+            out, err = stdout.decode("utf-8"), stderr.decode("utf-8")
+        except ProcessLookupError:
+            out, err = "", ""
+        err += f"\nTimeoutError: The execution exceeded the timeout of {timeout} seconds."
+    return _err_response(
+        f"<returncode>{rc}</returncode><stdout>{out}</stdout><stderr>{err}</stderr>",
+    )
+
+
+async def bound_view_text_file(
+    file_path: str, ranges: list[int] | None = None, *, work_dir: str,
+) -> ToolResponse:
+    """View the file content in the specified range with line numbers. If `ranges` is not provided, the entire file will be returned.
+
+    Args:
+        file_path (`str`): The target file path, relative to the session working directory.
+        ranges: The range of lines to be viewed (e.g. [1, 100]), inclusive. If not provided, the entire file will be returned.
+    """
+    try:
+        p = _safe_join(Path(work_dir), file_path)
+    except ValueError as e:
+        return _err_response(str(e))
+    return await view_text_file(str(p), ranges)
+
+
+async def bound_write_text_file(
+    file_path: str, content: str, ranges: list[int] | None = None, *, work_dir: str,
+) -> ToolResponse:
+    """Create/Replace/Overwrite content in a text file. When `ranges` is provided, the content will be replaced in the specified range. Otherwise, the entire file (if exists) will be overwritten.
+
+    Args:
+        file_path (`str`): The target file path, relative to the session working directory.
+        content (`str`): The content to be written.
+        ranges (`list[int] | None`): The range of lines to be replaced. If `None`, the entire file will be overwritten.
+    """
+    try:
+        p = _safe_join(Path(work_dir), file_path)
+    except ValueError as e:
+        return _err_response(str(e))
+    return await write_text_file(str(p), content, ranges)
+
+
+async def bound_execute_python_code(
+    code: str, timeout: float = 300, *, work_dir: str,
+) -> ToolResponse:
+    """Execute the given python code and capture the return code, standard output and error. Note you must `print` the output to get the result. The code runs with the session working directory as its current directory.
+
+    Args:
+        code (`str`): The Python code to be executed.
+        timeout (`float`, defaults to `300`): The maximum time (in seconds) allowed for the code to run.
+    """
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_file = os.path.join(temp_dir, f"tmp_{secrets.token_hex(8)}.py")
+        with open(temp_file, "w", encoding="utf-8") as f:
+            f.write(code)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", temp_file,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=env, cwd=work_dir,
+        )
+        return await _capture(proc, timeout)
+
+
+async def bound_execute_shell_command(
+    command: str, timeout: int = 300, *, work_dir: str,
+) -> ToolResponse:
+    """Execute given command and return the return code, standard output and error. The command runs with the session working directory as its current directory.
+
+    Args:
+        command (`str`): The shell command to execute.
+        timeout (`float`, defaults to `300`): The maximum time (in seconds) allowed for the command to run.
+    """
+    proc = await asyncio.create_subprocess_shell(
+        command,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        bufsize=0, cwd=work_dir,
+    )
+    return await _capture(proc, timeout)
+
+
+def build_session_toolkit(base: Toolkit, session_dir: Path, enable_shell: bool) -> Toolkit:
+    """按会话构造 Toolkit：复用全局技能元数据（免重扫），重绑 4 个文件/执行工具到会话目录。"""
+    tk = Toolkit()
+    tk.skills = dict(base.skills)
+    wd = str(session_dir)
+    # func_name 保留原生工具名，确保技能/提示词与 Agent 看到的名称不变
+    tk.register_tool_function(partial(bound_view_text_file, work_dir=wd), func_name="view_text_file")
+    tk.register_tool_function(partial(bound_write_text_file, work_dir=wd), func_name="write_text_file")
+    tk.register_tool_function(partial(bound_execute_python_code, work_dir=wd), func_name="execute_python_code")
+    if enable_shell:
+        tk.register_tool_function(partial(bound_execute_shell_command, work_dir=wd), func_name="execute_shell_command")
+    return tk
 
 
 # ---------------------------------------------------------------------------
