@@ -389,3 +389,67 @@ def test_require_sid_rejects_invalid():
         main._require_sid("../evil")
     assert ei.value.status_code == 400
     assert main._require_sid("sess-a") == "sess-a"
+
+
+# ---------------------------------------------------------------------------
+# 会话文件接口：上传 / 列表 / 下载
+# ---------------------------------------------------------------------------
+
+
+def test_upload_file_saves_to_session(client):
+    r = client.post("/api/files", files={"file": ("a.txt", b"hello", "text/plain")},
+                    data={"session_id": "sess-a"}, headers=USER)
+    assert r.status_code == 200, r.text
+    assert r.json()["name"] == "a.txt" and r.json()["size"] == 5
+    assert (main.WORKSPACE_DIR / "sess-a" / "a.txt").read_bytes() == b"hello"
+
+
+def test_upload_requires_user_token(client):
+    r = client.post("/api/files", files={"file": ("a.txt", b"x", "text/plain")},
+                    data={"session_id": "sess-a"})
+    assert r.status_code == 401
+
+
+def test_upload_filename_basename_only(client):
+    client.post("/api/files", files={"file": ("../../evil.txt", b"pwn", "text/plain")},
+                data={"session_id": "sess-a"}, headers=USER)
+    assert (main.WORKSPACE_DIR / "sess-a" / "evil.txt").read_bytes() == b"pwn"
+    assert not (main.WORKSPACE_DIR.parent / "evil.txt").exists()
+
+
+def test_upload_oversize_returns_413(client, monkeypatch):
+    monkeypatch.setattr(main, "MAX_UPLOAD_BYTES", 4)
+    r = client.post("/api/files", files={"file": ("a.txt", b"toolong", "text/plain")},
+                    data={"session_id": "sess-a"}, headers=USER)
+    assert r.status_code == 413
+
+
+def test_list_files_isolated_per_session(client):
+    client.post("/api/files", files={"file": ("a.txt", b"x", "text/plain")},
+                data={"session_id": "sess-a"}, headers=USER)
+    r = client.get("/api/files", params={"session_id": "sess-b"}, headers=USER)
+    assert r.status_code == 200 and r.json() == []
+    r2 = client.get("/api/files", params={"session_id": "sess-a"}, headers=USER)
+    assert [f["name"] for f in r2.json()] == ["a.txt"]
+
+
+def test_download_file_content(client):
+    client.post("/api/files", files={"file": ("a.txt", b"hello", "text/plain")},
+                data={"session_id": "sess-a"}, headers=USER)
+    r = client.get("/api/files/a.txt", params={"session_id": "sess-a"}, headers=USER)
+    assert r.status_code == 200 and r.content == b"hello"
+
+
+def test_download_missing_returns_404(client):
+    r = client.get("/api/files/nope.txt", params={"session_id": "sess-a"}, headers=USER)
+    assert r.status_code == 404
+
+
+def test_download_rejects_traversal(client):
+    # 用编码点号避免 httpx 对字面 ".." 做 URL 规范化；服务端解码为 ".." 触发 _safe_join 逃逸
+    r = client.get("/api/files/%2e%2e", params={"session_id": "sess-a"}, headers=USER)
+    assert r.status_code == 400
+
+
+def test_file_invalid_sid_returns_400(client):
+    assert client.get("/api/files", params={"session_id": "../evil"}, headers=USER).status_code == 400

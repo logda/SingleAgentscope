@@ -25,10 +25,11 @@ from typing import Any, Literal
 import frontmatter
 import yaml
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from urllib.parse import quote
 
 from agentscope.agent import ReActAgent
 from agentscope.formatter import OpenAIChatFormatter
@@ -393,6 +394,65 @@ async def chat(req: ChatRequest, _: None = Depends(verify_user)):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+# ---------------------------------------------------------------------------
+# 用户文件接口（会话级隔离）
+# ---------------------------------------------------------------------------
+
+
+def _file_url(name: str, sid: str) -> str:
+    return f"/api/files/{quote(name)}?session_id={sid}"
+
+
+@app.post("/api/files")
+async def upload_file(
+    file: UploadFile = File(...),
+    session_id: str = Form(...),
+    _: None = Depends(verify_user),
+):
+    sid = _require_sid(session_id)
+    name = Path(file.filename or "").name
+    if not name:
+        raise HTTPException(status_code=400, detail="非法的文件名")
+    raw = await file.read()
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过大小限制")
+    d = _session_dir(sid)
+    try:
+        dest = _safe_join(d, name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法路径") from None
+    dest.write_bytes(raw)
+    logger.info("会话 %s 上传文件: %s (%d bytes)", sid, name, len(raw))
+    return {"name": name, "size": len(raw), "url": _file_url(name, sid)}
+
+
+@app.get("/api/files")
+async def list_files(session_id: str = Query(...), _: None = Depends(verify_user)):
+    sid = _require_sid(session_id)
+    d = _session_dir(sid)
+    out = []
+    for p in sorted(d.iterdir()):
+        if p.is_file():
+            st = p.stat()
+            out.append(
+                {"name": p.name, "size": st.st_size, "mtime": st.st_mtime, "url": _file_url(p.name, sid)},
+            )
+    return out
+
+
+@app.get("/api/files/{name}")
+async def download_file(name: str, session_id: str = Query(...), _: None = Depends(verify_user)):
+    sid = _require_sid(session_id)
+    d = _session_dir(sid)
+    try:
+        p = _safe_join(d, name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法路径") from None
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(p, filename=name, media_type="application/octet-stream")
 
 
 # ---------------------------------------------------------------------------
