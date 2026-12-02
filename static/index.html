@@ -64,16 +64,51 @@
 
     <!-- 输入区 -->
     <footer class="shrink-0 border-t border-slate-200 bg-white px-4 py-3">
-      <form class="max-w-3xl mx-auto flex items-end gap-2" @submit.prevent="send()">
-        <textarea x-ref="input" x-model="input" @keydown.enter.prevent="if (!$event.shiftKey) send()"
-                  rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-                  class="flex-1 resize-none rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 max-h-40"
-                  :disabled="loading" x-effect="autoGrow()"></textarea>
-        <button x-show="!loading" type="submit" :disabled="!input.trim()"
-                class="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-sm font-medium rounded-xl px-4 py-2.5">发送</button>
-        <button x-show="loading" x-cloak type="button" @click="stop()"
-                class="bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium rounded-xl px-4 py-2.5">停止生成</button>
-      </form>
+      <div class="max-w-3xl mx-auto">
+        <!-- 会话文件面板 -->
+        <div class="mb-2">
+          <button type="button" @click="panelOpen = !panelOpen"
+                  class="text-xs text-slate-500 hover:text-slate-800 flex items-center gap-1">
+            <span x-text="panelOpen ? '▾' : '▸'"></span>
+            会话文件（<span x-text="files.length"></span>）
+          </button>
+          <div x-show="panelOpen" x-cloak
+               class="mt-1 border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-40 overflow-y-auto bg-slate-50">
+            <template x-for="f in files" :key="f.name">
+              <div class="flex items-center justify-between gap-2 px-3 py-1.5 text-xs">
+                <span class="truncate" x-text="f.name"></span>
+                <span class="flex items-center gap-2 shrink-0 text-slate-500">
+                  <span x-text="fmtSize(f.size)"></span>
+                  <a :href="fileUrl(f)" target="_blank" class="text-indigo-600 hover:underline">下载</a>
+                </span>
+              </div>
+            </template>
+            <div x-show="files.length === 0" class="px-3 py-2 text-xs text-slate-400">本会话暂无文件</div>
+          </div>
+        </div>
+        <!-- 待发送附件 -->
+        <div x-show="pendingFiles.length" x-cloak class="mb-2 flex flex-wrap gap-1.5">
+          <template x-for="(f, i) in pendingFiles" :key="i">
+            <span class="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-full px-2.5 py-1 text-xs">
+              <span x-text="f.name" class="max-w-[12rem] truncate"></span>
+              <button type="button" @click="removeFile(i)" class="hover:text-rose-600" title="移除">×</button>
+            </span>
+          </template>
+        </div>
+        <form class="flex items-end gap-2" @submit.prevent="send()">
+          <input type="file" multiple x-ref="fileInput" class="hidden" @change="pickFiles($event)">
+          <button type="button" @click="$refs.fileInput.click()" :disabled="loading" title="上传附件"
+                  class="rounded-xl border border-slate-300 px-3 py-2.5 text-sm hover:bg-slate-100 disabled:opacity-50">📎</button>
+          <textarea x-ref="input" x-model="input" @keydown.enter.prevent="if (!$event.shiftKey) send()"
+                    rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+                    class="flex-1 resize-none rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 max-h-40"
+                    :disabled="loading" x-effect="autoGrow()"></textarea>
+          <button x-show="!loading" type="submit" :disabled="!input.trim()"
+                  class="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-sm font-medium rounded-xl px-4 py-2.5">发送</button>
+          <button x-show="loading" x-cloak type="button" @click="stop()"
+                  class="bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium rounded-xl px-4 py-2.5">停止生成</button>
+        </form>
+      </div>
     </footer>
 
     <!-- 访问码弹窗 -->
@@ -101,10 +136,16 @@ function chat() {
     token: localStorage.getItem('ga_token') || new URLSearchParams(location.search).get('token') || '',
     tokenInput: '',
     tokenError: '',
+    sid: localStorage.getItem('ga_sid') || crypto.randomUUID(),
+    pendingFiles: [],     // 待发送的 File 对象
+    files: [],            // 会话文件列表（来自 GET /api/files）
+    panelOpen: false,
 
     async init() {
       try { marked.use({ breaks: true, gfm: true }); } catch (e) { /* 旧版 marked 没有 use，parse 时再传选项 */ }
+      localStorage.setItem('ga_sid', this.sid);
       await this.checkAuth();
+      if (this.authed) this.refreshFiles();
       this.$watch('input', () => this.$nextTick(() => this.autoGrow()));
     },
 
@@ -133,6 +174,7 @@ function chat() {
       this.tokenError = '';
       await this.checkAuth();
       if (!this.authed) this.tokenError = '访问码无效，请重试';
+      else this.refreshFiles();
     },
 
     logout() {
@@ -144,6 +186,22 @@ function chat() {
     async send() {
       const text = this.input.trim();
       if (!text || this.loading) return;
+      // 先上传附件，成功后才进入对话；失败保留输入与附件供重试
+      let uploaded = [];
+      if (this.pendingFiles.length) {
+        this.loading = true;
+        try {
+          uploaded = await this.uploadPending();
+        } catch (e) {
+          this.messages.push({ role: 'assistant', content: '⚠️ 文件上传失败：' + e.message });
+          this.loading = false;
+          this.scroll();
+          return;
+        }
+        this.pendingFiles = [];
+        this.loading = false;
+        this.refreshFiles();
+      }
       this.input = '';
       this.messages.push({ role: 'user', content: text });
       this.messages.push({ role: 'assistant', content: '', status: '准备中…' });
@@ -159,7 +217,7 @@ function chat() {
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...this.headers() },
-          body: JSON.stringify({ history, message: text }),
+          body: JSON.stringify({ history, message: text, session_id: this.sid, files: uploaded }),
           signal: this.controller.signal,
         });
         if (!res.ok) {
@@ -199,7 +257,7 @@ function chat() {
           if (evt.type === 'delta') { assistant.content += evt.text; assistant.status = ''; }
           else if (evt.type === 'reset') { assistant.content = ''; }
           else if (evt.type === 'status') { assistant.status = evt.text; }
-          else if (evt.type === 'done') { if (!assistant.content && evt.text) assistant.content = evt.text; assistant.status = ''; }
+          else if (evt.type === 'done') { if (!assistant.content && evt.text) assistant.content = evt.text; assistant.status = ''; this.refreshFiles(); }
           else if (evt.type === 'error') { assistant.content = assistant.content || ('⚠️ ' + evt.text); assistant.status = ''; }
           this.scroll();
         }
@@ -208,7 +266,52 @@ function chat() {
 
     stop() { if (this.controller) this.controller.abort(); },
 
-    clearChat() { if (!this.loading) this.messages = []; },
+    clearChat() {
+      if (this.loading) return;
+      this.sid = crypto.randomUUID();
+      localStorage.setItem('ga_sid', this.sid);
+      this.messages = [];
+      this.pendingFiles = [];
+      this.refreshFiles();
+    },
+
+    pickFiles(ev) {
+      this.pendingFiles.push(...Array.from(ev.target.files || []));
+      ev.target.value = '';
+    },
+    removeFile(i) { this.pendingFiles.splice(i, 1); },
+
+    async uploadPending() {
+      const names = [];
+      for (const f of this.pendingFiles) {
+        const fd = new FormData();
+        fd.append('file', f);
+        fd.append('session_id', this.sid);
+        const r = await fetch('/api/files', { method: 'POST', headers: this.headers(), body: fd });
+        if (!r.ok) {
+          let detail = r.statusText;
+          try { detail = (await r.json()).detail || detail; } catch (e) {}
+          throw new Error(detail);
+        }
+        names.push((await r.json()).name);
+      }
+      return names;
+    },
+
+    async refreshFiles() {
+      try {
+        const r = await fetch('/api/files?session_id=' + encodeURIComponent(this.sid), { headers: this.headers() });
+        this.files = r.ok ? await r.json() : [];
+      } catch (e) { this.files = []; }
+    },
+
+    // 下载走浏览器导航，无法带 header；有访问码时以 query token 鉴权
+    fileUrl(f) { return f.url + (this.token ? '&token=' + encodeURIComponent(this.token) : ''); },
+    fmtSize(n) {
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      return (n / 1024 / 1024).toFixed(1) + ' MB';
+    },
 
     render(md) {
       try { return marked.parse(md || '', { breaks: true, gfm: true }); } catch (e) { return this.escapeHtml(md); }

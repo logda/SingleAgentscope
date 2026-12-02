@@ -559,3 +559,9 @@ def test_chat_invalid_sid_returns_422(client):
     main.state.model = FakeModel([[[T("ok")]]])
     r = client.post("/api/chat", json={"message": "hi", "session_id": "../evil"}, headers=USER)
     assert r.status_code == 422
+
+
+def test_index_has_file_ui(client):
+    html = client.get("/").text
+    assert "/api/files" in html
+    assert "ga_sid" in html
