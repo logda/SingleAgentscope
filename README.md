@@ -7,6 +7,7 @@
 - **AgentScope ReActAgent**：按请求构造 Agent，通过 `InMemoryMemory` 回放最近 40 条会话历史。
 - **SKILL.md 热加载**：自动扫描 `skills/`，支持通过管理后台上传 `.md`、`.zip` 或 `.skill` 文件并立即生效。
 - **工具调用**：内置文件读取、文件写入、Python 执行，以及可配置的 Shell 执行。
+- **会话级文件能力**：问答区支持上传附件，Agent 用工具自主解析；会话文件面板与回复中的下载链接可取回文件。每个会话拥有独立的 `workspace/{session_id}/` 目录，工具读写与执行均限定在该目录内。
 - **SSE 流式输出**：支持正文增量、工具调用状态、中间推理重置、完成和错误事件。
 - **双层鉴权**：普通用户访问码与管理员密码分离。
 - **零构建前端**：用户页面和管理后台均为静态 HTML，无需 Node.js 或前端构建流程。
@@ -37,6 +38,7 @@ SingleAgentscope/
 │   └── admin.html              # 管理后台
 ├── skills/                     # 本地开发时的技能目录（不进入基础镜像）
 │   └── demo-skill/
+├── workspace/                  # 会话文件工作区（workspace/{session_id}/，运行时生成，不入库）
 ├── examples/                   # 智能体镜像模板，复制后改成自己的智能体
 │   ├── demo-agent/             # 无额外依赖：Dockerfile / AGENT.yaml / requirements.txt / skills/
 │   └── pdf-agent/              # 额外安装 pypdf、pdfplumber
@@ -192,7 +194,13 @@ docker compose up -d --build   # demo-agent :8001，pdf-agent :8002，密钥从�
 - 工具调用状态提示；
 - 停止生成；
 - 清空当前浏览器中的对话；
-- 本地保存用户访问码。
+- 本地保存用户访问码；
+- 📎 上传附件（可多选，发送前以 chips 展示、可移除），随消息交给 Agent 解析；
+- 输入区上方的"会话文件"折叠面板，列出本会话全部文件并可直接下载。
+
+**文件如何被解析**：上传的文件存入本会话目录，Agent 收到文件清单后用文件读取 / Python 等工具自主读取解析（支持的格式取决于运行环境安装的依赖，如 PDF 需镜像内装 pypdf 等）。Agent 生成的文件产物同样落在会话目录，回复中会给出形如 `[文件名](/api/files/文件名?session_id=...)` 的下载链接，也可在会话文件面板下载。
+
+**会话隔离**：每个浏览器持有一个持久 `session_id`（存 localStorage），文件落在 `workspace/{session_id}/`；同一浏览器刷新页面复用同一会话与文件。点击"清空对话"会开启新会话（新目录），旧会话文件仍保留在磁盘。不同会话之间的文件与工具执行互相隔离。
 
 对话历史仅保存在当前页面内存中，服务端不为每个请求持久化会话。
 
@@ -250,6 +258,11 @@ skills/
 | ---- | ----------- | ---------------------------- |
 | GET  | `/api/me`   | 校验用户访问码并返回服务信息 |
 | POST | `/api/chat` | SSE 流式对话                 |
+| POST | `/api/files` | 上传文件到会话目录（multipart：`file` + `session_id`，单文件 ≤ 20 MB） |
+| GET  | `/api/files` | 列出会话文件（查询参数 `session_id`） |
+| GET  | `/api/files/{name}` | 下载会话文件（查询参数 `session_id`，attachment） |
+
+`session_id` 格式为 `^[A-Za-z0-9_-]{4,64}$`；文件接口非法 sid 返回 400，路径穿越返回 400，文件缺失返回 404。`/api/chat` 请求体可选 `session_id`（默认 `default`）与 `files`（本轮上传的文件名列表，注入为瞬时上下文，不写回历史）。
 
 用户鉴权支持以下任意一种方式：
 
@@ -264,8 +277,22 @@ curl -N http://localhost:8000/api/chat \
   -H "X-User-Token: your-user-token" \
   -d '{
     "message": "帮我掷一个骰子",
-    "history": []
+    "history": [],
+    "session_id": "my-session-01"
   }'
+```
+
+上传文件并让 Agent 解析：
+
+```bash
+curl http://localhost:8000/api/files \
+  -H "X-User-Token: your-user-token" \
+  -F "file=@report.pdf" -F "session_id=my-session-01"
+
+curl -N http://localhost:8000/api/chat \
+  -H "Content-Type: application/json" \
+  -H "X-User-Token: your-user-token" \
+  -d '{"message": "总结这份报告", "session_id": "my-session-01", "files": ["report.pdf"]}'
 ```
 
 SSE 事件类型：
@@ -317,7 +344,11 @@ pytest -q
 - 技能容错加载；
 - Shell 工具开关；
 - 单文件与 ZIP 技能上传；
-- 路径穿越、软链接、无效 front matter 等非法上传拦截。
+- 路径穿越、软链接、无效 front matter 等非法上传拦截；
+- 文件上传 / 列表 / 下载接口（含 basename 归一、超限 413、穿越 400、缺失 404）；
+- 会话隔离（sid 校验、每会话独立目录、无 sid 走 default）；
+- 会话工具沙箱（路径逃逸拒绝、subprocess 工作目录隔离、技能复用、Shell 开关）；
+- 对话注入工作目录指引与文件注记。
 
 ## 部署与安全建议
 
@@ -325,6 +356,8 @@ pytest -q
 - 生产环境务必设置强 `USER_TOKEN` 和 `ADMIN_PASSWORD`，并通过 HTTPS 访问。
 - 多用户或公网部署建议在管理后台关闭 `execute_shell_command`。
 - `.env`、`config.json` 和运行后生成的 `skills/` 内容已被 `.gitignore` 忽略，请勿提交密钥或用户上传的技能。
+- `workspace/` 按会话累积用户上传与 Agent 产物，不会自动清理，需定期手动清理；该目录同样已被 `.gitignore` 忽略。容器部署建议为 `/app/workspace` 挂载独立卷。
+- 公网多用户部署务必设置 `USER_TOKEN`：会话目录以不可猜的 `session_id` 区隔，但文件接口与下载链接的访问控制仍依赖用户访问码。设置访问码后，面板下载会自动附带 `token` 查询参数；Agent 回复中的裸下载链接在开启访问码时需自行附加 `&token=...` 才能下载。
 - 前端 Tailwind CSS、Alpine.js 和 marked 通过 CDN 加载；完全离线的内网环境需将对应资源下载到 `static/` 并修改 HTML 引用。
 - 当前实现使用进程内全局状态和内存会话历史，不支持多进程共享状态。需要水平扩展时，应将会话、配置和技能状态迁移到外部存储。
 - 对外部署请以容器方式运行（见"用 Docker 构建自己的智能体"），容器即为 Python/Shell 工具的隔离边界；不要在容器中挂载 Docker socket 或宿主机敏感目录。
