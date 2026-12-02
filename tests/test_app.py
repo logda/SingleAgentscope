@@ -8,6 +8,7 @@ import json
 import os
 import zipfile
 import asyncio
+import time
 
 import pytest
 
@@ -565,3 +566,53 @@ def test_index_has_file_ui(client):
     html = client.get("/").text
     assert "/api/files" in html
     assert "ga_sid" in html
+
+
+def test_bound_python_large_output_completes(tmp_path):
+    # 回归：>64KB 输出不得因管道背压在 wait() 上假死到超时
+    d = tmp_path / "sess"; d.mkdir()
+    t0 = time.monotonic()
+    resp = asyncio.run(main.bound_execute_python_code("print('x' * 200000)", timeout=5, work_dir=str(d)))
+    elapsed = time.monotonic() - t0
+    text = resp.content[0]["text"]
+    assert "<returncode>0</returncode>" in text
+    assert "x" * 100 in text
+    assert elapsed < 4
+
+
+def test_bound_shell_timeout_kills_grandchildren(tmp_path):
+    # 回归：超时必须杀掉整个进程组，孙进程持有管道不得让工具挂起超过 timeout
+    d = tmp_path / "sess"; d.mkdir()
+    t0 = time.monotonic()
+    resp = asyncio.run(main.bound_execute_shell_command("sleep 6; echo done", timeout=2, work_dir=str(d)))
+    elapsed = time.monotonic() - t0
+    assert "TimeoutError" in resp.content[0]["text"]
+    assert elapsed < 5
+
+
+def test_upload_reads_in_bounded_chunks(client, monkeypatch):
+    # 回归：上传必须分块读取并提前熔断，不得无界 read() 全量入内存
+    from starlette.datastructures import UploadFile
+    monkeypatch.setattr(main, "MAX_UPLOAD_BYTES", 8)
+    calls = []
+    orig = UploadFile.read
+    async def spy(self, size=-1):
+        calls.append(size)
+        return await orig(self, size)
+    monkeypatch.setattr(UploadFile, "read", spy)
+    r = client.post("/api/files", files={"file": ("a.txt", b"0123456789", "text/plain")},
+                    data={"session_id": "sess-a"}, headers=USER)
+    assert r.status_code == 413
+    assert calls and all(s > 0 for s in calls)
+
+
+def test_index_sid_fallback_for_non_secure_context(client):
+    # 回归：HTTP 局域网部署无 crypto.randomUUID，须有 getRandomValues 兜底
+    html = client.get("/").text
+    assert "getRandomValues" in html
+
+
+def test_index_sanitizes_markdown_output(client):
+    # 回归：Agent 回复（可能含上传文件诱导的恶意 HTML）渲染前须消毒
+    html = client.get("/").text
+    assert "DOMPurify" in html

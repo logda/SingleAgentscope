@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sys
 import tempfile
 import zipfile
@@ -255,19 +256,33 @@ def _err_response(text: str) -> ToolResponse:
 
 
 async def _capture(proc: asyncio.subprocess.Process, timeout: float) -> ToolResponse:
-    """等待子进程结束并捕获输出，超时则终止；契约与原生执行工具一致。"""
+    """等待子进程结束并捕获输出，超时则终止整个进程组。
+
+    直接对 communicate() 计时（边读边等），避免先 wait() 时大输出触发管道背压假死；
+    子进程以 start_new_session 启动，超时杀进程组以防孙进程持有管道继续挂起。
+    """
     try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout)
-        stdout, stderr = await proc.communicate()
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         out, err, rc = stdout.decode("utf-8"), stderr.decode("utf-8"), proc.returncode
     except asyncio.TimeoutError:
         rc = -1
-        try:
-            proc.terminate()
-            stdout, stderr = await proc.communicate()
-            out, err = stdout.decode("utf-8"), stderr.decode("utf-8")
-        except ProcessLookupError:
-            out, err = "", ""
+        out, err = "", ""
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(os.getpgid(proc.pid), sig)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5)
+                out, err = stdout.decode("utf-8"), stderr.decode("utf-8")
+                break
+            except asyncio.TimeoutError:
+                continue
+            except ProcessLookupError:
+                break
         err += f"\nTimeoutError: The execution exceeded the timeout of {timeout} seconds."
     return _err_response(
         f"<returncode>{rc}</returncode><stdout>{out}</stdout><stderr>{err}</stderr>",
@@ -326,7 +341,7 @@ async def bound_execute_python_code(
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-u", temp_file,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env=env, cwd=work_dir,
+            env=env, cwd=work_dir, start_new_session=True,
         )
         return await _capture(proc, timeout)
 
@@ -343,7 +358,7 @@ async def bound_execute_shell_command(
     proc = await asyncio.create_subprocess_shell(
         command,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        bufsize=0, cwd=work_dir,
+        bufsize=0, cwd=work_dir, start_new_session=True,
     )
     return await _capture(proc, timeout)
 
@@ -553,9 +568,13 @@ async def upload_file(
     name = Path(file.filename or "").name
     if not name:
         raise HTTPException(status_code=400, detail="非法的文件名")
-    raw = await file.read()
-    if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件超过大小限制")
+    chunks, size = [], 0
+    while chunk := await file.read(1024 * 1024):
+        size += len(chunk)
+        if size > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="文件超过大小限制")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
     d = _session_dir(sid)
     try:
         dest = _safe_join(d, name)
